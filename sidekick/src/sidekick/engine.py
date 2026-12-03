@@ -629,6 +629,30 @@ async def _iter_capture_chunks(state: SessionState):
         yield item
 
 
+def _notify_silence_autostop(notify: Callable[[object], None], message: str) -> None:
+    """Surface the silence auto-stop as an immediate alert, not just a logged error.
+
+    Without this, a session whose loop has already exited still reads as
+    "live" in `status` — duration keeps counting from session start and the
+    line count simply stops growing — so nothing distinguishes a genuinely
+    quiet room from the loop having silently stopped. That gap is how a real
+    engagement call went unnoticed until the transcript was reviewed after
+    the meeting ended (most of it missing). Routes through the same `notify`
+    callable used for findings so it reaches the same toast/log path.
+    """
+    from sidekick.queue.priority_queue import ActionResult
+
+    notify(
+        ActionResult(
+            question="Sidekick stopped listening",
+            action_type="diagnostic",
+            answer=message,
+            confidence="high",
+            priority="high",
+        )
+    )
+
+
 async def _consume_audio(state: SessionState, notify: Callable[[object], None]) -> None:
     """Consume audio chunks, transcribe, batch, and dispatch for classification.
 
@@ -690,6 +714,7 @@ async def _consume_audio(state: SessionState, notify: Callable[[object], None]) 
                         f"Auto-stopped: no speech detected for {SILENCE_TIMEOUT_SECS}s. "
                         f"Call stop for the summary, or listen to start a new session."
                     )
+                    _notify_silence_autostop(notify, state.last_error)
                     break
                 continue
             except StopAsyncIteration:
@@ -729,6 +754,7 @@ async def _consume_audio(state: SessionState, notify: Callable[[object], None]) 
                         f"Call stop for the summary, or listen to start "
                         f"a new session."
                     )
+                    _notify_silence_autostop(notify, state.last_error)
                     break
 
                 # Classify when enough time has passed
