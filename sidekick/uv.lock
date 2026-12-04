@@ -1568,7 +1568,7 @@ requires-dist = [
     { name = "ddgs", specifier = ">=6.0" },
     { name = "faster-whisper", marker = "extra == 'live'", specifier = ">=1.0.0" },
     { name = "httpx", specifier = ">=0.27.0" },
-    { name = "mcp", extras = ["cli"], specifier = ">=1.0.0" },
+    { name = "mcp", extras = ["cli"], specifier = ">=1.0.0,<2" },
     { name = "numpy", marker = "extra == 'live'", specifier = ">=1.24.0" },
     { name = "pillow", marker = "extra == 'live'", specifier = ">=10.0.0" },
     { name = "pyaudiowpatch", marker = "extra == 'live'", specifier = ">=0.2.12" },
