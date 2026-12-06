@@ -1,8 +1,12 @@
 """Tests for CLI install/uninstall behaviour.
 
-Covers the two install/uninstall fixes:
-  * the MCP registration now pins ``SIDEKICK_WORKSPACE_ROOT`` so grounding and
-    research resolve to the open workspace rather than the server's cwd; and
+Covers:
+  * MCP registration omits ``${workspaceFolder}`` by default so VS Code can
+    start Sidekick even when no folder is open (workspace discovery happens
+    at runtime via MCP ``roots/list``), auto-repairs legacy ``${workspaceFolder}``
+    entries, and honours explicit ``--workspace`` paths;
+  * ``_check_vscode_autostart`` warns when ``chat.mcp.autostart`` is ``never``;
+  * ``_file_uri_to_path`` converts Windows and POSIX MCP root URIs cleanly; and
   * the uninstaller detects when it is running from *inside* the uv tool
     environment (the Windows self-lock that previously left a corrupted tool
     dir behind and printed a misleading "already removed").
@@ -11,17 +15,75 @@ Covers the two install/uninstall fixes:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from sidekick import cli
+from sidekick.server import _file_uri_to_path
 
 
 class TestRegisterMcpServer:
-    def test_writes_workspace_root_env(self, tmp_path, monkeypatch):
+    def test_omits_workspace_folder_variable_by_default(self, tmp_path, monkeypatch):
         monkeypatch.setattr(cli, "_get_vscode_user_settings_path", lambda: tmp_path)
         cli._register_mcp_server()
         entry = json.loads((tmp_path / "mcp.json").read_text(encoding="utf-8"))
         server = entry["servers"]["sidekick"]
-        assert server["env"]["SIDEKICK_WORKSPACE_ROOT"] == "${workspaceFolder}"
+        assert server["type"] == "stdio"
+        assert "env" not in server
+
+    def test_sets_explicit_workspace_root_when_provided(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cli, "_get_vscode_user_settings_path", lambda: tmp_path)
+        ws = tmp_path / "my-repo"
+        ws.mkdir()
+        cli._register_mcp_server(workspace_root=str(ws))
+        entry = json.loads((tmp_path / "mcp.json").read_text(encoding="utf-8"))
+        server = entry["servers"]["sidekick"]
+        assert server["env"]["SIDEKICK_WORKSPACE_ROOT"] == str(ws.resolve())
+
+    def test_repairs_legacy_workspace_folder_variable(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cli, "_get_vscode_user_settings_path", lambda: tmp_path)
+        legacy = {
+            "servers": {
+                "sidekick": {
+                    "type": "stdio",
+                    "command": "powershell",
+                    "args": ["-NoProfile", "-Command", "sidekick serve"],
+                    "env": {"SIDEKICK_WORKSPACE_ROOT": "${workspaceFolder}"},
+                }
+            }
+        }
+        (tmp_path / "mcp.json").write_text(json.dumps(legacy), encoding="utf-8")
+        cli._register_mcp_server()
+        repaired = json.loads((tmp_path / "mcp.json").read_text(encoding="utf-8"))
+        assert "env" not in repaired["servers"]["sidekick"]
+
+
+class TestCheckVscodeAutostart:
+    def test_warns_when_autostart_is_never(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(cli, "_get_vscode_user_settings_path", lambda: tmp_path)
+        (tmp_path / "settings.json").write_text(
+            '{\n  "chat.mcp.autostart": "never"\n}\n', encoding="utf-8"
+        )
+        cli._check_vscode_autostart()
+        assert "chat.mcp.autostart" in capsys.readouterr().out
+
+    def test_silent_when_autostart_is_default(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(cli, "_get_vscode_user_settings_path", lambda: tmp_path)
+        (tmp_path / "settings.json").write_text(
+            '{\n  "chat.mcp.autostart": "newAndOutdated"\n}\n', encoding="utf-8"
+        )
+        cli._check_vscode_autostart()
+        assert capsys.readouterr().out == ""
+
+
+class TestFileUriToPath:
+    def test_windows_encoded_drive_uri(self):
+        assert _file_uri_to_path("file:///c%3A/dev/working-dir") == Path("c:/dev/working-dir")
+
+    def test_posix_uri(self):
+        assert _file_uri_to_path("file:///home/user/project") == Path("/home/user/project")
+
+    def test_ignores_non_file_uri(self):
+        assert _file_uri_to_path("https://github.com/Kenniola/sidekick-copilot") is None
 
 
 class TestForceUtf8Output:

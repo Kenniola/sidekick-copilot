@@ -61,12 +61,14 @@ myproject:
 
 ### Step 4 — Use it
 
-Open **VS Code** → open **Copilot Chat** (`Ctrl+Shift+I`) → type:
+Restart **VS Code** (if it was already open) → open **Copilot Chat** (`Ctrl+Shift+I`) → select the **`sidekick`** agent and type:
 
 ```
-@sidekick listen
-@sidekick listen --config myproject
+listen
+listen --config myproject
 ```
+
+VS Code starts the Sidekick MCP server automatically on first use (no folder needs to be open; when a folder *is* open, Sidekick discovers it via MCP roots automatically for workspace grounding). If prompted about MCP sandboxing on first run, allow Sidekick to run outside the sandbox so it can read your `gh` token and capture system audio. You can also pin a fixed workspace folder anytime with `sidekick init --workspace C:\path\to\repo`.
 
 ---
 

@@ -177,7 +177,9 @@ def _cmd_init():
     gh_token = _check_github_token()
 
     # 4. Register MCP server in VS Code User Settings
-    _register_mcp_server()
+    workspace_root = _arg_value("--workspace")
+    _register_mcp_server(workspace_root=workspace_root)
+    _check_vscode_autostart()
 
     # 5. Install sidekick-notify VS Code extension
     _install_notify_extension()
@@ -185,18 +187,24 @@ def _cmd_init():
     # 6. Deploy agent instructions to VS Code User prompts
     _install_agent_definition()
 
+    # 6b. Pre-flight check that the MCP server module imports cleanly
+    server_ok = _verify_server_ready()
+
     # 7. Summary
     print("\n" + "\u2501" * 50)
     print("\u2713 Sidekick is ready!\n")
+    if not server_ok:
+        print("\u26a0\ufe0f  MCP server pre-flight import failed — see warning above.\n")
     if not gh_token:
         print("\u26a0\ufe0f  No GitHub token detected.")
         print("   Install gh CLI and run: gh auth login")
         print("   Or set GITHUB_TOKEN in your environment.\n")
     print("Next steps:")
     print(f"  1. Edit your customer profiles: {customers_file}")
-    print("  2. In VS Code Copilot Chat, type:")
-    print("       @sidekick listen              \u2014 start with defaults")
-    print("       @sidekick listen --config acme \u2014 use a customer profile")
+    print("  2. Restart VS Code (if already open) — the MCP server starts automatically on first use")
+    print("  3. In VS Code Copilot Chat, select the 'sidekick' agent and type:")
+    print("       listen              \u2014 start with defaults")
+    print("       listen --config acme \u2014 use a customer profile")
     print(f"\nConfig reference: {user_dir / 'customers.yaml'}")
 
 
@@ -311,8 +319,16 @@ def _uninstall_agent_definition():
         print("\u2713 Agent definition not found (already removed)")
 
 
-def _register_mcp_server():
-    """Register sidekick as an MCP server in VS Code User Settings."""
+def _register_mcp_server(workspace_root: str | None = None):
+    """Register sidekick as an MCP server in VS Code User Settings.
+
+    Intentionally omits ``${workspaceFolder}`` from User ``mcp.json``: VS Code
+    refuses to launch a User-scoped server with ``${workspaceFolder}`` whenever
+    no single folder is open (empty window, multi-root workspace, or standalone
+    Chat window). Instead, ``sidekick.server`` discovers the active folder at
+    runtime via MCP ``roots/list``. Pass ``workspace_root`` (``--workspace``)
+    only to pin a fixed concrete path.
+    """
     vscode_dir = _get_vscode_user_settings_path()
     if not vscode_dir:
         print("\u26a0\ufe0f  VS Code User settings directory not found — skipping MCP registration")
@@ -321,25 +337,23 @@ def _register_mcp_server():
 
     mcp_file = vscode_dir / "mcp.json"
 
+    resolved_workspace = (
+        str(Path(workspace_root).expanduser().resolve()) if workspace_root else None
+    )
+
     # Build the MCP server entry
     python_path = sys.executable
-    server_entry = {
+    server_entry: dict = {
+        "type": "stdio",
         "command": "powershell",
         "args": [
             "-NoProfile",
             "-Command",
             f"$env:GITHUB_TOKEN = (gh auth token); & '{python_path}' -m sidekick.server",
         ],
-        # Point grounding/research at the user's currently open workspace. Both
-        # build_grounding_context() and the research pipeline read
-        # SIDEKICK_WORKSPACE_ROOT (default "."); without this they resolve
-        # relative to the MCP server's process cwd, which is unreliable and
-        # silently skips the team's .github/instructions standards. VS Code
-        # substitutes ${workspaceFolder} when it launches the server.
-        "env": {
-            "SIDEKICK_WORKSPACE_ROOT": "${workspaceFolder}",
-        },
     }
+    if resolved_workspace:
+        server_entry["env"] = {"SIDEKICK_WORKSPACE_ROOT": resolved_workspace}
 
     # Load or create mcp.json
     mcp_config: dict = {"servers": {}}
@@ -357,7 +371,35 @@ def _register_mcp_server():
         mcp_config["servers"] = {}
 
     if "sidekick" in mcp_config["servers"]:
-        print(f"\u2713 MCP server already registered in {mcp_file}")
+        existing = mcp_config["servers"]["sidekick"]
+        existing_env = existing.get("env") if isinstance(existing, dict) else None
+        updated = False
+
+        # Repair legacy entries containing ${workspaceFolder} so they start in
+        # empty VS Code windows without "Variable workspaceFolder can not be resolved".
+        if (
+            isinstance(existing_env, dict)
+            and existing_env.get("SIDEKICK_WORKSPACE_ROOT") == "${workspaceFolder}"
+        ):
+            if resolved_workspace:
+                existing_env["SIDEKICK_WORKSPACE_ROOT"] = resolved_workspace
+            else:
+                existing_env.pop("SIDEKICK_WORKSPACE_ROOT", None)
+                if not existing_env:
+                    existing.pop("env", None)
+            updated = True
+        elif resolved_workspace and isinstance(existing, dict):
+            existing.setdefault("env", {})["SIDEKICK_WORKSPACE_ROOT"] = resolved_workspace
+            updated = True
+
+        if updated:
+            mcp_file.write_text(
+                json.dumps(mcp_config, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            print(f"\u2713 Updated existing MCP server entry in {mcp_file}")
+        else:
+            print(f"\u2713 MCP server already registered in {mcp_file}")
         return
 
     mcp_config["servers"]["sidekick"] = server_entry
@@ -366,6 +408,42 @@ def _register_mcp_server():
         encoding="utf-8",
     )
     print(f"\u2713 Registered MCP server in {mcp_file}")
+
+
+def _check_vscode_autostart() -> None:
+    """Warn (read-only) if VS Code has MCP autostart explicitly disabled."""
+    vscode_dir = _get_vscode_user_settings_path()
+    if not vscode_dir:
+        return
+    settings_file = vscode_dir / "settings.json"
+    if not settings_file.exists():
+        return
+    try:
+        raw = settings_file.read_text(encoding="utf-8")
+        # Tolerate JSONC comments/trailing commas by matching the key directly
+        if '"chat.mcp.autostart"' in raw and '"never"' in raw:
+            import re
+
+            if re.search(r'"chat\.mcp\.autostart"\s*:\s*"never"', raw):
+                print(
+                    "\u26a0\ufe0f  VS Code has \"chat.mcp.autostart\": \"never\" — "
+                    "Sidekick won't start automatically until you either click "
+                    "Start in MCP: List Servers or set chat.mcp.autostart to "
+                    "\"newAndOutdated\"."
+                )
+    except OSError:
+        pass
+
+
+def _verify_server_ready() -> bool:
+    """Quick import check so broken MCP/dependency installs fail during init."""
+    try:
+        import sidekick.server  # noqa: F401
+        print("\u2713 MCP server module verified")
+        return True
+    except Exception as e:  # noqa: BLE001 — surface clear diagnostic during init
+        print(f"\u26a0\ufe0f  MCP server import check failed: {type(e).__name__}: {e}")
+        return False
 
 
 def _cmd_serve():

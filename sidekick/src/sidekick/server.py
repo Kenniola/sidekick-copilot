@@ -27,7 +27,9 @@ try:
 except ImportError:
     pass  # optional [live] dependency
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
+from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from sidekick.config import load_config
 from sidekick.session_state import SessionState
@@ -81,6 +83,52 @@ _MAX_STOP_RESPONSE_CHARS = 8000
 # ---------------------------------------------------------------------------
 # Internals
 # ---------------------------------------------------------------------------
+
+
+def _file_uri_to_path(uri: str) -> Path | None:
+    """Convert a ``file://`` MCP root URI to a local :class:`Path`, or None."""
+    parsed = urlparse(str(uri))
+    if parsed.scheme.lower() != "file":
+        return None
+    raw_path = unquote(parsed.path or "")
+    # Windows file URIs arrive as "/C:/path/..." or "/c%3A/path/..."
+    if len(raw_path) >= 3 and raw_path[0] == "/" and raw_path[2] == ":":
+        raw_path = raw_path[1:]
+    if not raw_path:
+        return None
+    return Path(raw_path)
+
+
+async def _sync_workspace_root_from_mcp(ctx: Context | None) -> Path | None:
+    """Discover the active VS Code workspace folder via MCP ``roots/list``.
+
+    Avoids requiring ``${workspaceFolder}`` in User ``mcp.json`` (which makes
+    VS Code refuse to start the server whenever no folder is open). When
+    ``SIDEKICK_WORKSPACE_ROOT`` is already explicitly set to a concrete path,
+    that value wins untouched; otherwise we query the MCP client's roots and
+    cache the first existing folder in ``SIDEKICK_WORKSPACE_ROOT``.
+    """
+    existing = os.environ.get("SIDEKICK_WORKSPACE_ROOT", "").strip()
+    if existing and existing != "${workspaceFolder}":
+        return Path(existing)
+    if existing == "${workspaceFolder}":
+        os.environ.pop("SIDEKICK_WORKSPACE_ROOT", None)
+
+    if ctx is None or getattr(ctx, "session", None) is None:
+        return None
+
+    try:
+        roots_result = await asyncio.wait_for(ctx.session.list_roots(), timeout=2.0)
+        for root in getattr(roots_result, "roots", None) or []:
+            candidate = _file_uri_to_path(str(getattr(root, "uri", "")))
+            if candidate is not None and candidate.exists():
+                os.environ["SIDEKICK_WORKSPACE_ROOT"] = str(candidate)
+                logger.info("Workspace root discovered via MCP roots: %s", candidate)
+                return candidate
+    except Exception as e:  # noqa: BLE001 — roots/list is optional per MCP client
+        logger.debug("MCP roots/list unavailable: %s", e)
+
+    return None
 
 
 def _init_session(config_name: str = "default"):
@@ -234,7 +282,11 @@ async def _get_grounding_context_async() -> str:
 
 
 @server.tool()
-async def listen(config: str = "default", confirmed: bool = False) -> str:
+async def listen(
+    config: str = "default",
+    confirmed: bool = False,
+    ctx: Context | None = None,
+) -> str:
     """Start capturing system audio and transcribing in real-time.
 
     Captures audio from your default speakers/headset via WASAPI loopback
@@ -279,6 +331,7 @@ async def listen(config: str = "default", confirmed: bool = False) -> str:
             f"{_install_hint('live')}"
         )
 
+    await _sync_workspace_root_from_mcp(ctx)
     _init_session(config)
 
     # Archive any prior session's live alerts so the feed starts clean for this
@@ -618,13 +671,18 @@ async def add_context(
 
 
 @server.tool()
-async def research(question: str, depth: str = "medium") -> str:
+async def research(
+    question: str,
+    depth: str = "medium",
+    ctx: Context | None = None,
+) -> str:
     """Research a question instantly. Searches MS Learn and workspace docs.
 
     Args:
         question: The question to research.
         depth: 'quick' (fast lookup), 'medium' (multi-source), 'deep' (thorough).
     """
+    await _sync_workspace_root_from_mcp(ctx)
     pipeline = _state.research or ResearchPipeline()
 
     result = await pipeline.execute_direct(
@@ -647,6 +705,7 @@ async def prototype(
     description: str,
     type: str = "notebook",
     columns: str = "",
+    ctx: Context | None = None,
 ) -> str:
     """Generate working code on the fly during the meeting.
 
@@ -655,6 +714,7 @@ async def prototype(
         type: 'notebook' (PySpark), 'sql' (T-SQL), 'dax' (measures), 'pipeline'.
         columns: Optional comma-separated column list.
     """
+    await _sync_workspace_root_from_mcp(ctx)
     config = _state.config or load_config("default")
     pipeline = _state.prototype or PrototypePipeline(config=config)
 

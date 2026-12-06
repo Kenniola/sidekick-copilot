@@ -80,6 +80,31 @@ if (-not $ghCmd) {
     Write-Host "[OK] GitHub CLI authenticated" -ForegroundColor Green
 }
 
+# --- Step 2b: Auto-inherit corporate PyPI mirror from pip (if configured) ---
+# On managed laptops where public PyPI (files.pythonhosted.org) is blocked,
+# pip often already has global.index-url configured to an internal mirror
+# while uv does not. Propagate it to uv automatically so installs succeed.
+$uvToml = Join-Path $env:APPDATA "uv\uv.toml"
+$hasUvIndex = [bool]$env:UV_INDEX_URL
+if (-not $hasUvIndex -and (Test-Path $uvToml)) {
+    if ((Get-Content $uvToml -Raw -ErrorAction SilentlyContinue) -match '(?m)^\s*index-url\s*=') {
+        $hasUvIndex = $true
+    }
+}
+if (-not $hasUvIndex -and (Get-Command pip -ErrorAction SilentlyContinue)) {
+    $pipIndex = (pip config get global.index-url 2>$null | Out-String).Trim()
+    if ($pipIndex -and $pipIndex -match '^https?://' -and $pipIndex -notmatch 'pypi\.org') {
+        Write-Host "[i] Detected corporate PyPI mirror from pip config: $pipIndex" -ForegroundColor Yellow
+        $env:UV_INDEX_URL = $pipIndex
+        New-Item -ItemType Directory -Force -Path (Split-Path $uvToml) | Out-Null
+        if (Test-Path $uvToml) {
+            Add-Content -Path $uvToml -Value "`nindex-url = `"$pipIndex`"" -Encoding utf8
+        } else {
+            Set-Content -Path $uvToml -Value "index-url = `"$pipIndex`"" -Encoding utf8
+        }
+    }
+}
+
 # --- Step 3: Install sidekick via uv tool ---
 # Distribution: public Git repo. Install needs an authenticated `git` (the
 # GitHub CLI auth above covers HTTPS via the credential helper). Override with
