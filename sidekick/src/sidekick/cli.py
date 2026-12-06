@@ -176,10 +176,11 @@ def _cmd_init():
     # 3. Check for GitHub token
     gh_token = _check_github_token()
 
-    # 4. Register MCP server in VS Code User Settings
+    # 4. Register MCP server in VS Code User Settings & Copilot CLI config
     workspace_root = _arg_value("--workspace")
     _register_mcp_server(workspace_root=workspace_root)
-    _check_vscode_autostart()
+    _register_copilot_mcp_server(workspace_root=workspace_root)
+    _ensure_vscode_autostart()
 
     # 5. Install sidekick-notify VS Code extension
     _install_notify_extension()
@@ -410,29 +411,136 @@ def _register_mcp_server(workspace_root: str | None = None):
     print(f"\u2713 Registered MCP server in {mcp_file}")
 
 
-def _check_vscode_autostart() -> None:
-    """Warn (read-only) if VS Code has MCP autostart explicitly disabled."""
+def _get_copilot_config_dir() -> Path:
+    """Return the Copilot CLI / Agent Host config directory (~/.copilot)."""
+    return Path.home() / ".copilot"
+
+
+def _register_copilot_mcp_server(workspace_root: str | None = None) -> None:
+    """Register sidekick in ~/.copilot/mcp-config.json for Copilot Agent Host / CLI.
+
+    VS Code's Copilot Agent Host reads ~/.copilot/mcp-config.json in addition to
+    VS Code User mcp.json. Writing both ensures Sidekick has an installed config
+    regardless of whether the user launches it from VS Code Chat, the Agents
+    window, or Copilot CLI.
+    """
+    copilot_dir = _get_copilot_config_dir()
+    copilot_dir.mkdir(parents=True, exist_ok=True)
+    config_file = copilot_dir / "mcp-config.json"
+
+    resolved_workspace = (
+        str(Path(workspace_root).expanduser().resolve()) if workspace_root else None
+    )
+    python_path = sys.executable
+    entry: dict = {
+        "type": "local",
+        "command": "powershell",
+        "args": [
+            "-NoProfile",
+            "-Command",
+            f"$env:GITHUB_TOKEN = (gh auth token); & '{python_path}' -m sidekick.server",
+        ],
+        "tools": ["*"],
+    }
+    if resolved_workspace:
+        entry["env"] = {"SIDEKICK_WORKSPACE_ROOT": resolved_workspace}
+
+    data: dict = {"mcpServers": {}}
+    if config_file.exists():
+        try:
+            loaded = json.loads(config_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (json.JSONDecodeError, ValueError, OSError):
+            backup = config_file.with_suffix(".json.bak")
+            shutil.copy2(config_file, backup)
+            print(f"\u26a0\ufe0f  Backed up corrupt {config_file} to {backup}")
+            data = {"mcpServers": {}}
+
+    servers = data.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        servers = {}
+        data["mcpServers"] = servers
+
+    servers["sidekick"] = entry
+    config_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    print(f"\u2713 Registered MCP server in {config_file}")
+
+
+def _unregister_copilot_mcp_server() -> None:
+    """Remove sidekick entry from ~/.copilot/mcp-config.json."""
+    config_file = _get_copilot_config_dir() / "mcp-config.json"
+    if not config_file.exists():
+        return
+    try:
+        data = json.loads(config_file.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, ValueError, OSError):
+        return
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict) or "sidekick" not in servers:
+        return
+    del servers["sidekick"]
+    config_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    print(f"\u2713 Removed sidekick from {config_file}")
+
+
+def _ensure_vscode_autostart() -> None:
+    """Ensure VS Code's ``chat.mcp.autostart`` is set to ``newAndOutdated``.
+
+    Edits ``settings.json`` in-place while preserving JSONC comments and
+    formatting. If ``chat.mcp.autostart`` is already ``newAndOutdated`` or
+    ``onlyNew``, leaves the file untouched.
+    """
+    import re
+
     vscode_dir = _get_vscode_user_settings_path()
     if not vscode_dir:
         return
+    vscode_dir.mkdir(parents=True, exist_ok=True)
     settings_file = vscode_dir / "settings.json"
+
     if not settings_file.exists():
+        settings_file.write_text(
+            json.dumps({"chat.mcp.autostart": "newAndOutdated"}, indent=4) + "\n",
+            encoding="utf-8",
+        )
+        print(f"\u2713 Enabled MCP autostart in {settings_file}")
         return
+
     try:
         raw = settings_file.read_text(encoding="utf-8")
-        # Tolerate JSONC comments/trailing commas by matching the key directly
-        if '"chat.mcp.autostart"' in raw and '"never"' in raw:
-            import re
-
-            if re.search(r'"chat\.mcp\.autostart"\s*:\s*"never"', raw):
-                print(
-                    "\u26a0\ufe0f  VS Code has \"chat.mcp.autostart\": \"never\" — "
-                    "Sidekick won't start automatically until you either click "
-                    "Start in MCP: List Servers or set chat.mcp.autostart to "
-                    "\"newAndOutdated\"."
-                )
     except OSError:
-        pass
+        return
+
+    key_pattern = re.compile(r'("chat\.mcp\.autostart"\s*:\s*")([^"]*)(")')
+    m = key_pattern.search(raw)
+    if m:
+        if m.group(2) in ("newAndOutdated", "onlyNew"):
+            print(f"\u2713 VS Code MCP autostart already enabled ({m.group(2)})")
+            return
+        updated = key_pattern.sub(r'\g<1>newAndOutdated\g<3>', raw, count=1)
+        settings_file.write_text(updated, encoding="utf-8")
+        print(f"\u2713 Enabled MCP autostart in {settings_file} (was {m.group(2)})")
+        return
+
+    # Key absent — insert before the final closing brace without stripping comments
+    close_idx = raw.rfind("}")
+    if close_idx == -1:
+        return
+    before = raw[:close_idx].rstrip()
+    after = raw[close_idx:]
+    if before.endswith("{"):
+        updated = f'{before}\n    "chat.mcp.autostart": "newAndOutdated"\n{after}'
+    else:
+        comma = "" if before.endswith(",") else ","
+        updated = f'{before}{comma}\n    "chat.mcp.autostart": "newAndOutdated"\n{after}'
+    settings_file.write_text(updated, encoding="utf-8")
+    print(f"\u2713 Enabled MCP autostart in {settings_file}")
+
+
+def _check_vscode_autostart() -> None:
+    """Backward-compatible alias that ensures MCP autostart is enabled."""
+    _ensure_vscode_autostart()
 
 
 def _verify_server_ready() -> bool:
@@ -725,8 +833,9 @@ def _cmd_uninstall():
 
     print()
 
-    # 1. Remove MCP entry from VS Code User settings
+    # 1. Remove MCP entries from VS Code User settings & Copilot CLI config
     _unregister_mcp_server()
+    _unregister_copilot_mcp_server()
 
     # 2. Uninstall sidekick-notify extension
     code_cmd = shutil.which("code")

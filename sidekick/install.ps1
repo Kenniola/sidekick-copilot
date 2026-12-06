@@ -89,8 +89,9 @@ if (-not $ghCmd) {
 
 # --- Step 2b: Auto-inherit corporate PyPI mirror from pip (if configured) ---
 # On managed laptops where public PyPI (files.pythonhosted.org) is blocked,
-# pip often already has global.index-url configured to an internal mirror
-# while uv does not. Propagate it to uv automatically so installs succeed.
+# IT often deploys index-url into C:\ProgramData\pip\pip.ini (even when pip
+# itself is not installed) or user pip config, while uv is unconfigured.
+# Check pip.ini files first, then fall back to `pip config get`.
 $uvToml = Join-Path $env:APPDATA "uv\uv.toml"
 $hasUvIndex = [bool]$env:UV_INDEX_URL
 if (-not $hasUvIndex -and (Test-Path $uvToml)) {
@@ -98,22 +99,38 @@ if (-not $hasUvIndex -and (Test-Path $uvToml)) {
         $hasUvIndex = $true
     }
 }
-if (-not $hasUvIndex -and (Get-Command pip -ErrorAction SilentlyContinue)) {
+if (-not $hasUvIndex) {
     $pipIndex = ""
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $rawPipIndex = pip config get global.index-url 2>$null
-        if ($LASTEXITCODE -eq 0 -and $rawPipIndex) {
-            $pipIndex = ($rawPipIndex | Out-String).Trim()
+    $pipIniPaths = @(
+        (Join-Path $env:APPDATA "pip\pip.ini"),
+        (Join-Path $env:USERPROFILE "pip\pip.ini"),
+        (Join-Path $env:ProgramData "pip\pip.ini")
+    )
+    foreach ($ini in $pipIniPaths) {
+        if ($ini -and (Test-Path $ini)) {
+            $rawIni = Get-Content $ini -Raw -ErrorAction SilentlyContinue
+            if ($rawIni -match '(?m)^\s*index-url\s*=\s*(\S+)') {
+                $pipIndex = $Matches[1].Trim()
+                break
+            }
         }
-    } catch {
-        $pipIndex = ""
-    } finally {
-        $ErrorActionPreference = $prevEAP
+    }
+    if (-not $pipIndex -and (Get-Command pip -ErrorAction SilentlyContinue)) {
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $rawPipIndex = pip config get global.index-url 2>$null
+            if ($LASTEXITCODE -eq 0 -and $rawPipIndex) {
+                $pipIndex = ($rawPipIndex | Out-String).Trim()
+            }
+        } catch {
+            $pipIndex = ""
+        } finally {
+            $ErrorActionPreference = $prevEAP
+        }
     }
     if ($pipIndex -and $pipIndex -match '^https?://' -and $pipIndex -notmatch 'pypi\.org') {
-        Write-Host "[i] Detected corporate PyPI mirror from pip config: $pipIndex" -ForegroundColor Yellow
+        Write-Host "[i] Detected corporate PyPI mirror: $pipIndex" -ForegroundColor Yellow
         $env:UV_INDEX_URL = $pipIndex
         New-Item -ItemType Directory -Force -Path (Split-Path $uvToml) | Out-Null
         if (Test-Path $uvToml) {
@@ -146,6 +163,16 @@ Write-Host "[OK] sidekick-copilot installed" -ForegroundColor Green
 # --- Step 4: Run sidekick init ---
 Write-Host ""
 sidekick init
+
+# If VS Code is already running, its active Agent Host session won't know
+# about newly added MCP configs until reloaded (otherwise clicking Start
+# fails with "has no installed config to restart").
+if (Get-Process -Name "Code" -ErrorAction SilentlyContinue) {
+    Write-Host ""
+    Write-Host "[!] VS Code is currently running." -ForegroundColor Yellow
+    Write-Host "    Reload or restart VS Code (Ctrl+Shift+P -> 'Developer: Reload Window')" -ForegroundColor Yellow
+    Write-Host "    and open a new chat so it auto-starts the Sidekick MCP server." -ForegroundColor Yellow
+}
 
 Write-Host ""
 Write-Host "=== Installation complete ===" -ForegroundColor Cyan
