@@ -70,9 +70,16 @@ if (-not $ghCmd) {
     Write-Host "[!] Run 'gh auth login' now to authenticate, then re-run this installer." -ForegroundColor Yellow
     exit 0
 } else {
-    # Check if authenticated
-    $ghToken = gh auth token 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    # Check if authenticated (guard PS 5.1: redirected native stderr triggers Stop)
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $ghToken = gh auth token 2>&1
+        $ghExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    if ($ghExit -ne 0) {
         Write-Host "[!] GitHub CLI found but not logged in." -ForegroundColor Yellow
         Write-Host "    Run 'gh auth login' first, then re-run this installer." -ForegroundColor Yellow
         exit 1
@@ -92,7 +99,19 @@ if (-not $hasUvIndex -and (Test-Path $uvToml)) {
     }
 }
 if (-not $hasUvIndex -and (Get-Command pip -ErrorAction SilentlyContinue)) {
-    $pipIndex = (pip config get global.index-url 2>$null | Out-String).Trim()
+    $pipIndex = ""
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $rawPipIndex = pip config get global.index-url 2>$null
+        if ($LASTEXITCODE -eq 0 -and $rawPipIndex) {
+            $pipIndex = ($rawPipIndex | Out-String).Trim()
+        }
+    } catch {
+        $pipIndex = ""
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
     if ($pipIndex -and $pipIndex -match '^https?://' -and $pipIndex -notmatch 'pypi\.org') {
         Write-Host "[i] Detected corporate PyPI mirror from pip config: $pipIndex" -ForegroundColor Yellow
         $env:UV_INDEX_URL = $pipIndex
