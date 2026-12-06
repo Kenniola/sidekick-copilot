@@ -133,31 +133,26 @@ class AudioCapture:
         if self.is_capturing:
             return
 
-        import pyaudiowpatch as pyaudio
-
-        self._pa = pyaudio.PyAudio()
-        device = self._resolve_device(self._pa)
-        self._source_rate = int(device["defaultSampleRate"])
-        self._source_channels = device["maxInputChannels"]
-
-        logger.info(
-            "Audio capture: %s (rate=%d, ch=%d)",
-            device["name"],
-            self._source_rate,
-            self._source_channels,
-        )
-
+        # Keep PyAudio() creation, stream open/close, and terminate() all on the
+        # capture thread — Windows WASAPI/PortAudio has COM thread affinity and
+        # raises OSError(-9999) if callback streams are opened from a different
+        # thread than PyAudio().
         self.is_capturing = True
         self._stop_event.clear()
         self._loop = asyncio.get_running_loop()
 
-        # Start capture thread
+        ready = threading.Event()
+        init_error: list[BaseException] = []
         self._thread = threading.Thread(
             target=self._capture_thread,
-            args=(self._pa, device),
+            args=(ready, init_error),
             daemon=True,
         )
         self._thread.start()
+        ready.wait(timeout=10.0)
+        if init_error:
+            self.is_capturing = False
+            raise init_error[0]
 
     async def _drain_queue(self) -> AsyncIterator[np.ndarray]:
         """Yield audio chunks from the queue, tracking each chunk's offset.
@@ -313,30 +308,23 @@ class AudioCapture:
 
         raise RuntimeError("No microphone input device found for (me) capture.")
 
-    def _capture_thread(self, pa, device: dict):
-        """Run in a background thread — receives audio via non-blocking callback.
+    def _capture_thread(
+        self,
+        ready: threading.Event,
+        init_error: list[BaseException],
+    ):
+        """Run in a background thread — owns PyAudio and receives audio via callback.
 
-        Uses PortAudio callback mode instead of blocking ``stream.read()``: on
-        Windows WASAPI loopback, ``stream.read()`` blocks indefinitely whenever
-        no audio is playing through the speakers. If the user calls ``stop``
-        during silence, a blocked ``stream.read()`` prevents the thread from
-        exiting before ``pa.terminate()``, causing a native PortAudio crash
-        that kills the MCP server process. Callback mode lets this loop poll
-        ``self._stop_event`` every 100ms and close the stream cleanly even in
-        complete silence.
+        All PortAudio / WASAPI calls (``PyAudio()``, ``open()``, ``stop_stream()``,
+        ``close()``, ``terminate()``) execute on this single thread to satisfy
+        Windows COM thread affinity. Uses PortAudio callback mode instead of
+        blocking ``stream.read()`` so ``stop()`` during complete silence exits
+        cleanly in ~0.1s instead of blocking forever and crashing on teardown.
         """
         import pyaudiowpatch as pyaudio
 
-        frames_per_chunk = int(self._source_rate * self.chunk_duration)
-        buffer_size = 1024
-        buffer: list[bytes] = []
-        frames_collected = 0
-        # Cumulative seconds of audio read from the stream before the current
-        # chunk. Because the stream is read in real time this equals the true
-        # audio position of each chunk, independent of how far transcription
-        # has fallen behind. Silent chunks are counted here (so the timeline
-        # stays continuous) even though they are not emitted.
-        captured_seconds = 0.0
+        pa = None
+        stream = None
         raw_queue: queue.SimpleQueue[tuple[bytes, int]] = queue.SimpleQueue()
 
         def _audio_callback(in_data, frame_count, _time_info, _status):
@@ -346,8 +334,30 @@ class AudioCapture:
                 raw_queue.put((in_data, frame_count))
             return (None, pyaudio.paContinue)
 
-        stream = None
         try:
+            pa = pyaudio.PyAudio()
+            device = self._resolve_device(pa)
+            self._source_rate = int(device["defaultSampleRate"])
+            self._source_channels = device["maxInputChannels"]
+
+            logger.info(
+                "Audio capture: %s (rate=%d, ch=%d)",
+                device["name"],
+                self._source_rate,
+                self._source_channels,
+            )
+
+            frames_per_chunk = int(self._source_rate * self.chunk_duration)
+            buffer_size = 1024
+            buffer: list[bytes] = []
+            frames_collected = 0
+            # Cumulative seconds of audio read from the stream before the current
+            # chunk. Because the stream is read in real time this equals the true
+            # audio position of each chunk, independent of how far transcription
+            # has fallen behind. Silent chunks are counted here (so the timeline
+            # stays continuous) even though they are not emitted.
+            captured_seconds = 0.0
+
             stream = pa.open(
                 format=pyaudio.paInt16,
                 channels=self._source_channels,
@@ -358,7 +368,24 @@ class AudioCapture:
                 stream_callback=_audio_callback,
             )
             stream.start_stream()
+        except Exception as e:
+            init_error.append(e)
+            ready.set()
+            if stream:
+                try:
+                    stream.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if pa:
+                try:
+                    pa.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+            return
 
+        ready.set()
+
+        try:
             while self.is_capturing and not self._stop_event.is_set():
                 try:
                     data, frame_count = raw_queue.get(timeout=0.1)
@@ -393,6 +420,11 @@ class AudioCapture:
                     pass
                 try:
                     stream.close()
+                except Exception:  # noqa: BLE001 — cleanup is best-effort
+                    pass
+            if pa:
+                try:
+                    pa.terminate()
                 except Exception:  # noqa: BLE001 — cleanup is best-effort
                     pass
             # Push sentinel
