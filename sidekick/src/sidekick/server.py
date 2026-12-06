@@ -809,13 +809,15 @@ async def stop(deliverables: bool = True) -> str:
             summary. Set False to skip the extra LLM call.
     """
 
-    # Stop audio capture FIRST — this signals the capture thread to exit
-    # cleanly before we cancel the listen task. Cancelling the task while
-    # the capture thread is still writing to PyAudio can cause a C-level crash.
+    # Stop all audio captures FIRST (loopback + optional mic) — this signals
+    # the capture threads to exit cleanly before we cancel the listen task.
+    # Cancelling the task while a capture thread is still inside PortAudio can
+    # cause a C-level crash.
     # Note: engine.run_listen_loop's finally block may have already called
     # stop() and close() — these methods are safe to call multiple times.
-    if _state.audio_capture:
-        _state.audio_capture.stop()
+    for cap in getattr(_state, "audio_captures", None) or [_state.audio_capture]:
+        if cap is not None:
+            cap.stop()
 
     if _state.listen_task and not _state.listen_task.done():
         # Give the loop a few seconds to exit naturally via the sentinel

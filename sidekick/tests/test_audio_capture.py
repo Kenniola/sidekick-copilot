@@ -219,5 +219,67 @@ class TestSpeakerAttribution:
         assert cap.speaker_label == "(me)"
 
 
+class TestSafeShutdown:
+    @pytest.mark.asyncio
+    async def test_skips_pa_terminate_if_thread_still_alive(self):
+        """Never call PyAudio.terminate() while a reader thread is still alive."""
+        cap = AudioCapture(max_queue_chunks=4)
+        cap.is_capturing = True
+        cap._queue.put_nowait(None)
+
+        terminated = {"called": False}
+
+        class _FakePa:
+            def terminate(self):
+                terminated["called"] = True
+
+        class _StuckThread:
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                pass  # simulates a C call that timed out and is still alive
+
+        cap._pa = _FakePa()
+        cap._thread = _StuckThread()
+
+        async for _ in cap.start():
+            pass
+
+        assert terminated["called"] is False
+        assert cap._pa is None
+
+    @pytest.mark.asyncio
+    async def test_calls_pa_terminate_when_thread_exits_cleanly(self):
+        cap = AudioCapture(max_queue_chunks=4)
+        cap.is_capturing = True
+        cap._queue.put_nowait(None)
+
+        terminated = {"called": False}
+
+        class _FakePa:
+            def terminate(self):
+                terminated["called"] = True
+
+        class _CleanThread:
+            def __init__(self):
+                self.alive = True
+
+            def is_alive(self):
+                return self.alive
+
+            def join(self, timeout=None):
+                self.alive = False
+
+        cap._pa = _FakePa()
+        cap._thread = _CleanThread()
+
+        async for _ in cap.start():
+            pass
+
+        assert terminated["called"] is True
+        assert cap._pa is None
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

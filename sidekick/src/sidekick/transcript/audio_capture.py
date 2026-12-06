@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import queue
 import threading
 from typing import AsyncIterator
 
@@ -67,6 +68,7 @@ class AudioCapture:
         )
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_event = threading.Event()
 
         # Audio-position bookkeeping (5a). ``last_chunk_offset`` is the
         # start offset (seconds from capture start) of the most recently
@@ -103,12 +105,19 @@ class AudioCapture:
                 yield chunk
         finally:
             self.is_capturing = False
+            self._stop_event.set()
             # Wait for capture thread to close its stream before
             # terminating PyAudio — avoids C-level crash.
             if self._thread and self._thread.is_alive():
                 self._thread.join(timeout=3.0)
             if self._pa is not None:
-                self._pa.terminate()
+                if self._thread and self._thread.is_alive():
+                    logger.warning(
+                        "Audio capture thread still alive after stop; skipping "
+                        "PyAudio.terminate() to avoid a native crash."
+                    )
+                else:
+                    self._pa.terminate()
                 self._pa = None
 
     def begin(self) -> None:
@@ -139,6 +148,7 @@ class AudioCapture:
         )
 
         self.is_capturing = True
+        self._stop_event.clear()
         self._loop = asyncio.get_running_loop()
 
         # Start capture thread
@@ -193,6 +203,7 @@ class AudioCapture:
     def stop(self):
         """Signal the capture to stop."""
         self.is_capturing = False
+        self._stop_event.set()
         # Push sentinel to unblock the async generator. If the queue is full,
         # make room so the sentinel is never lost.
         try:
@@ -303,7 +314,17 @@ class AudioCapture:
         raise RuntimeError("No microphone input device found for (me) capture.")
 
     def _capture_thread(self, pa, device: dict):
-        """Run in a background thread — reads audio and pushes chunks to the async queue."""
+        """Run in a background thread — receives audio via non-blocking callback.
+
+        Uses PortAudio callback mode instead of blocking ``stream.read()``: on
+        Windows WASAPI loopback, ``stream.read()`` blocks indefinitely whenever
+        no audio is playing through the speakers. If the user calls ``stop``
+        during silence, a blocked ``stream.read()`` prevents the thread from
+        exiting before ``pa.terminate()``, causing a native PortAudio crash
+        that kills the MCP server process. Callback mode lets this loop poll
+        ``self._stop_event`` every 100ms and close the stream cleanly even in
+        complete silence.
+        """
         import pyaudiowpatch as pyaudio
 
         frames_per_chunk = int(self._source_rate * self.chunk_duration)
@@ -316,6 +337,14 @@ class AudioCapture:
         # has fallen behind. Silent chunks are counted here (so the timeline
         # stays continuous) even though they are not emitted.
         captured_seconds = 0.0
+        raw_queue: queue.SimpleQueue[tuple[bytes, int]] = queue.SimpleQueue()
+
+        def _audio_callback(in_data, frame_count, _time_info, _status):
+            if not self.is_capturing or self._stop_event.is_set():
+                return (None, pyaudio.paComplete)
+            if in_data:
+                raw_queue.put((in_data, frame_count))
+            return (None, pyaudio.paContinue)
 
         stream = None
         try:
@@ -326,17 +355,18 @@ class AudioCapture:
                 input=True,
                 input_device_index=device["index"],
                 frames_per_buffer=buffer_size,
+                stream_callback=_audio_callback,
             )
+            stream.start_stream()
 
-            while self.is_capturing:
+            while self.is_capturing and not self._stop_event.is_set():
                 try:
-                    data = stream.read(buffer_size, exception_on_overflow=False)
-                except OSError:
-                    logger.warning("Audio read error, retrying...")
+                    data, frame_count = raw_queue.get(timeout=0.1)
+                except queue.Empty:
                     continue
 
                 buffer.append(data)
-                frames_collected += buffer_size
+                frames_collected += frame_count
 
                 if frames_collected >= frames_per_chunk:
                     chunk = self._process_buffer(buffer)
@@ -357,8 +387,14 @@ class AudioCapture:
             logger.exception("Audio capture thread error")
         finally:
             if stream:
-                stream.stop_stream()
-                stream.close()
+                try:
+                    stream.stop_stream()
+                except Exception:  # noqa: BLE001 — stream may already be stopped
+                    pass
+                try:
+                    stream.close()
+                except Exception:  # noqa: BLE001 — cleanup is best-effort
+                    pass
             # Push sentinel
             if self._loop and self._loop.is_running():
                 self._loop.call_soon_threadsafe(
